@@ -65,7 +65,7 @@ struct llama_context {
 
     bool uses_kv_rows() const { return kv_rows_active; }
 
-    ggml_backend_sched_t get_sched() const;
+    LLAMA_API ggml_backend_sched_t get_sched() const;
 
     uint32_t n_ctx()     const;
     uint32_t n_ctx_seq() const;
