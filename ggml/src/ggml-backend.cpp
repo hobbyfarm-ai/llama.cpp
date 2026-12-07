@@ -2514,10 +2514,7 @@ void ggml_backend_sched_reserve_size(ggml_backend_sched_t sched, struct ggml_cgr
     GGML_ASSERT(sched);
     GGML_ASSERT((int)sched->hash_set.size >= measure_graph->n_nodes + measure_graph->n_leafs);
 
-    // Match ggml_backend_sched_reserve's order (synchronize → split_graph → reserve →
-    // reset). A leading reset would wipe sched->hv_tensor_copies before split_graph,
-    // which the pipeline_parallel input duplicate tracking relies on; without this
-    // match, multi-GPU pp=on chunk allocations diverge from real-alloc.
+    // Keep the same reservation order as ggml_backend_sched_reserve for pipeline input copies.
     ggml_backend_sched_synchronize(sched);
     ggml_backend_sched_split_graph(sched, measure_graph);
     ggml_gallocr_reserve_n_size(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids, sizes);

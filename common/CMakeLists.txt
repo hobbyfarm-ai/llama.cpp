@@ -62,8 +62,6 @@ add_library(${TARGET}
     base64.hpp
     best_fit.cpp
     best_fit.h
-    best_fit_breakdown.cpp
-    best_fit_breakdown.h
     chat-auto-parser-generator.cpp
     chat-auto-parser-helpers.cpp
     chat-auto-parser.h

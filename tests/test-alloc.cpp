@@ -1191,6 +1191,30 @@ static void test_view_init_after_max_size_split() {
     GGML_ASSERT(view1->view_src == parent);
 }
 
+static void test_reserve_size_matches(int n_buffers) {
+    dummy_backend backend = dummy_backend_init(64);
+    ggml_backend_buffer_type_t bufts[] = { &backend.buffer_type, &backend.buffer_type };
+    ggml_gallocr_ptr actual(ggml_gallocr_new_n(bufts, n_buffers));
+    ggml_gallocr_ptr measured(ggml_gallocr_new_n(bufts, n_buffers));
+
+    for (int n_elements : { 8, 4, 12, 2 }) {
+        auto [ctx, graph, ctx_ptr] = make_context();
+        ggml_tensor * input = make_input_1d(ctx, n_elements);
+        ggml_tensor * output = ggml_scale(ctx, input, 2.0f);
+        ggml_set_output(output);
+        ggml_build_forward_expand(graph, output);
+
+        GGML_ASSERT(ggml_gallocr_reserve(actual.get(), graph));
+        const size_t n_allocations = backend.context->buffers.size();
+        size_t sizes[2] = {};
+        ggml_gallocr_reserve_n_size(measured.get(), graph, nullptr, nullptr, sizes);
+        GGML_ASSERT(backend.context->buffers.size() == n_allocations);
+        for (int i = 0; i < n_buffers; i++) {
+            GGML_ASSERT(sizes[i] == ggml_gallocr_get_buffer_size(actual.get(), i));
+        }
+    }
+}
+
 static void run(const char * name, void (*f)()) {
     printf("%s ", name);
     fflush(stdout);
@@ -1212,6 +1236,8 @@ int main() {
     run("test_multiple_buffer_types", test_multiple_buffer_types);
     run("test_buffer_size_zero", test_buffer_size_zero);
     run("test_reallocation", test_reallocation);
+    run("test_reserve_size_matches(1)", []() { test_reserve_size_matches(1); });
+    run("test_reserve_size_matches(2)", []() { test_reserve_size_matches(2); });
     run("test_graph_optimize_alloc_dep", test_graph_optimize_alloc_dep);
     run("test_graph_optimize_scratch", test_graph_optimize_scratch);
     run("test_buft_alloc_buffer_n_single_buffer", test_buft_alloc_buffer_n_single_buffer);

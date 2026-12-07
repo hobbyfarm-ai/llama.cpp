@@ -8,11 +8,8 @@
 // will actually take.
 
 #include "best_fit.h"
-#include "best_fit_breakdown.h"
 
-#include "../src/llama-ext.h"     // llama_get_memory_breakdown,
-                                  // llama_model_n_devices, llama_model_get_device
-#include "../src/llama-context.h" // llama_context::get_sched, get_backend_buf_exp_size
+#include "../src/llama-ext.h"
 
 #include "ggml-backend.h"
 
@@ -25,7 +22,6 @@ namespace {
 
 // Aggregates per-buft maps into per-device sums. Index n_devices is host.
 struct device_buckets {
-    int    n_devices;
     size_t weights[BEST_FIT_MAX_DEVICES + 1];
     size_t kv     [BEST_FIT_MAX_DEVICES + 1];
     size_t compute[BEST_FIT_MAX_DEVICES + 1];
@@ -41,18 +37,7 @@ int buft_to_dev_idx(ggml_backend_buffer_type_t buft, llama_model * model, int n_
     return n_devices;
 }
 
-template <typename Map>
-void accumulate_buft_map(const Map & m, llama_model * model, int n_devices,
-                         size_t * out_per_device) {
-    for (const auto & [buft, bytes] : m) {
-        int idx = buft_to_dev_idx(buft, model, n_devices);
-        out_per_device[idx] += bytes;
-    }
-}
-
-bool fill_prediction(llama_model * model, llama_context * ctx,
-                     const char * path_model, bool use_mmap,
-                     best_fit_prediction & pred) {
+bool fill_prediction(llama_model * model, llama_context * ctx, best_fit_prediction & pred) {
     pred.n_devices = (int) llama_model_n_devices(model);
     if (pred.n_devices > BEST_FIT_MAX_DEVICES) {
         snprintf(pred.error_msg, sizeof(pred.error_msg),
@@ -61,23 +46,16 @@ bool fill_prediction(llama_model * model, llama_context * ctx,
         return false;
     }
     device_buckets b{};
-    b.n_devices = pred.n_devices;
-
-    accumulate_buft_map(
-        best_fit::model_breakdown_mmap_aware(model, path_model, use_mmap),
-        model, b.n_devices, b.weights);
 
     {
         llama_memory_breakdown mb = llama_get_memory_breakdown(ctx);
         for (const auto & [buft, mbd] : mb) {
-            int idx = buft_to_dev_idx(buft, model, b.n_devices);
-            b.kv[idx] += mbd.context;
+            int idx = buft_to_dev_idx(buft, model, pred.n_devices);
+            b.weights[idx] += mbd.model;
+            b.kv[idx]      += mbd.context;
+            b.compute[idx] += mbd.compute;
         }
     }
-
-    accumulate_buft_map(
-        best_fit::compute_breakdown_max(ctx),
-        model, b.n_devices, b.compute);
 
     auto fill_dev = [&](int idx, ggml_backend_dev_t dev, bool is_host) {
         best_fit_device_breakdown & d = pred.devices[idx];
@@ -114,8 +92,8 @@ bool fill_prediction(llama_model * model, llama_context * ctx,
         d.total_used_bytes      = d.weights_bytes + d.kv_cache_bytes
                                 + d.recurrent_state_bytes + d.compute_bytes;
     };
-    fill_dev(b.n_devices, nullptr, /*is_host=*/true);  // host first so GPU fallback can read it
-    for (int i = 0; i < b.n_devices; i++) {
+    fill_dev(pred.n_devices, nullptr, /*is_host=*/true);  // host first so GPU fallback can read it
+    for (int i = 0; i < pred.n_devices; i++) {
         fill_dev(i, llama_model_get_device(model, i), /*is_host=*/false);
     }
     return true;
@@ -208,8 +186,6 @@ bool prediction_fits_budget(const best_fit_prediction & pred,
 
 // Build a context, fill the prediction, optionally run the probe-alloc test.
 bool run_pass(llama_model * model,
-              const char * path_model,
-              bool use_mmap,
               const llama_context_params & cparams,
               best_fit_prediction & p,
               bool * out_alloc_fits = nullptr) {
@@ -220,7 +196,7 @@ bool run_pass(llama_model * model,
         snprintf(p.error_msg, sizeof(p.error_msg), "failed to create llama_context");
         return false;
     }
-    const bool ok = fill_prediction(model, ctx, path_model, use_mmap, p);
+    const bool ok = fill_prediction(model, ctx, p);
     llama_free(ctx);  // free the dry-run ctx before probing so it doesn't compete
     if (ok && out_alloc_fits) {
         *out_alloc_fits = probe_total_fits(p, model);
@@ -228,11 +204,8 @@ bool run_pass(llama_model * model,
     return ok;
 }
 
-// Predict with real load's pp=on→pp=off fallback. If the pp=on probe-alloc
-// fails, redo with pipeline_parallel forced off and use those numbers.
+// Retry without pipeline parallelism when its allocation probe or budget check fails.
 bool predict_with_pp_fallback(llama_model * model,
-                              const char * path_model,
-                              bool use_mmap,
                               const llama_context_params & cparams,
                               best_fit_prediction & out_pred,
                               const size_t * headroom_per_device = nullptr) {
@@ -240,8 +213,6 @@ bool predict_with_pp_fallback(llama_model * model,
     const bool can_fallback = pp_fallback_possible(model, cparams);
     if (!run_pass(
             model,
-            path_model,
-            use_mmap,
             cparams,
             out_pred,
             can_fallback && !headroom_per_device ? &pp_on_fits : nullptr)) {
@@ -254,33 +225,12 @@ bool predict_with_pp_fallback(llama_model * model,
         llama_context_params cp_no_pp = cparams;
         cp_no_pp.pipeline_parallel_type = LLAMA_PIPELINE_PARALLEL_DISABLED;
         best_fit_prediction pred_no_pp{};
-        if (run_pass(model, path_model, use_mmap, cp_no_pp, pred_no_pp)) {
+        if (run_pass(model, cp_no_pp, pred_no_pp)) {
             out_pred = pred_no_pp;
         }
     }
 
     out_pred.status = BEST_FIT_STATUS_SUCCESS;
-    return true;
-}
-
-// Mirrors the loader's load_mode resolution: AUTO maps unless a device lacks mmap support.
-bool resolve_use_mmap(llama_model * model, enum llama_load_mode load_mode) {
-    if (!llama_supports_mmap()) return false;
-    switch (load_mode) {
-        case LLAMA_LOAD_MODE_MMAP:
-        case LLAMA_LOAD_MODE_MMAP_MLOCK:
-            return true;
-        case LLAMA_LOAD_MODE_AUTO:
-            break;
-        default:
-            return false;
-    }
-    const int n_devices = (int) llama_model_n_devices(model);
-    for (int i = 0; i < n_devices; i++) {
-        ggml_backend_dev_props props;
-        ggml_backend_dev_get_props(llama_model_get_device(model, i), &props);
-        if (!props.caps.mmap_support) return false;
-    }
     return true;
 }
 
@@ -307,8 +257,7 @@ extern "C" best_fit_prediction best_fit_predict(
         return pred;
     }
 
-    const bool use_mmap = resolve_use_mmap(model, mparams->load_mode);
-    if (!predict_with_pp_fallback(model, path_model, use_mmap, *cparams, pred)) {
+    if (!predict_with_pp_fallback(model, *cparams, pred)) {
         llama_model_free(model);
         return pred;
     }
@@ -355,14 +304,13 @@ extern "C" best_fit_max_ctx_result best_fit_max_ctx(
         return r;
     }
 
-    const bool use_mmap = resolve_use_mmap(model, mparams->load_mode);
     auto fits_at = [&](uint32_t n_ctx, best_fit_prediction & out_pred) -> bool {
         if (n_ctx > 256) n_ctx = (n_ctx / 256) * 256;
         if (n_ctx < 1)   n_ctx = 1;
 
         llama_context_params cp = *cparams;
         cp.n_ctx = n_ctx;
-        if (!predict_with_pp_fallback(model, path_model, use_mmap, cp, out_pred, headroom_per_device)) {
+        if (!predict_with_pp_fallback(model, cp, out_pred, headroom_per_device)) {
             return false;
         }
 

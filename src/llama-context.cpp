@@ -841,19 +841,12 @@ void llama_context::sched_reserve() {
 
     const uint32_t n_outputs_pp = std::min(n_tokens, cparams.n_outputs_max);
 
-    // In no_alloc=true mode the three worst-case reservations below need to go
-    // through the size-only path (so the gallocr's shadow vbuffer accumulates
-    // per-chunk maxes across calls). graph_reserve only fires that path when a
-    // sizes ptr is non-null, so we pass these throwaway buffers; values are
-    // ignored, only the side effect on the shadow vbuffer matters.
-    std::vector<size_t> sizes_pp(model.no_alloc() ? backends.size() : 0);
-    std::vector<size_t> sizes_tg(model.no_alloc() ? backends.size() : 0);
-    std::vector<size_t> sizes_pp2(model.no_alloc() ? backends.size() : 0);
+    size_t * sizes = model.no_alloc() ? backend_buf_exp_size.data() : nullptr;
 
     // reserve pp (prompt processing) graph first so that buffers are only allocated once
     {
         auto * gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get(),
-                model.no_alloc(), model.no_alloc() ? sizes_pp.data() : nullptr);
+                model.no_alloc(), sizes);
         if (!gf) {
             if (cparams.pipeline_parallel) {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
@@ -885,7 +878,7 @@ void llama_context::sched_reserve() {
         n_nodes_tg  = n_nodes_pp;
     } else {
         auto * gf = graph_reserve(n_seqs, n_seqs, n_seqs, mctx.get(),
-                model.no_alloc(), model.no_alloc() ? sizes_tg.data() : nullptr);
+                model.no_alloc(), sizes);
         if (!gf) {
             throw std::runtime_error("failed to allocate compute tg buffers");
         }
@@ -900,7 +893,6 @@ void llama_context::sched_reserve() {
     {
         // TODO: the worst case graph is not always reached for `n_seqs > 1`
         //       need to implement a more robust mechanism that tries a few different inputs and analyzes the results
-        size_t * sizes = model.no_alloc() ? sizes_pp2.data() : nullptr;
         ggml_cgraph * gf = nullptr;
         switch (model.arch) {
             case LLM_ARCH_KIMI_LINEAR:
