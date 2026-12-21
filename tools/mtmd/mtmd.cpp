@@ -5882,6 +5882,21 @@ mtmd_memory_usage mtmd_get_memory_usage(const char * mmproj_fname,
     }
 }
 
+size_t mtmd_get_memory_usage_by_device(
+        const char * mmproj_fname, struct mtmd_context_params ctx_params,
+        struct mtmd_device_memory * devices, size_t capacity,
+        int * image_max_tokens, bool * use_non_causal) {
+    const auto usage = mtmd_get_memory_usage(mmproj_fname, ctx_params);
+    if (image_max_tokens) { *image_max_tokens = usage.image_max_tokens; }
+    if (use_non_causal)   { *use_non_causal = usage.use_non_causal; }
+    if (devices && capacity >= usage.backend_mem_usage.size()) {
+        for (const auto & entry : usage.backend_mem_usage) {
+            *devices++ = { entry.first, entry.second };
+        }
+    }
+    return usage.backend_mem_usage.size();
+}
+
 //
 // realtime audio input
 //

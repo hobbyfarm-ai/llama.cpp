@@ -631,6 +631,18 @@ MTMD_API int32_t mtmd_gen_audio_process(mtmd_context * ctx,
 
 /////////////////////////////////////////
 
+struct mtmd_device_memory {
+    ggml_backend_dev_t device; // NULL denotes host memory
+    size_t bytes;
+};
+
+// Returns the required device count, or zero on failure. Writes entries only if they all fit.
+// The image token limit and attention flag are optional outputs.
+MTMD_API size_t mtmd_get_memory_usage_by_device(
+        const char * mmproj_fname, struct mtmd_context_params ctx_params,
+        struct mtmd_device_memory * devices, size_t capacity,
+        int * image_max_tokens, bool * use_non_causal);
+
 // test function, to be used in test-mtmd-c-api.c
 MTMD_API mtmd_input_chunks * mtmd_test_create_input_chunks(void);
 
